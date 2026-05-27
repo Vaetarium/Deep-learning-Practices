@@ -1,0 +1,20 @@
+[project]
+name = "dl-homework"
+version = "0.1.0"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "torch-geometric",
+
+    "numpy",
+    "scipy",
+    "pandas",
+    "scikit-learn",
+
+    "matplotlib",
+    "jupyterlab",
+    "ipykernel",
+    "tqdm",
+]

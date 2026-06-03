@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
-
+from typing import Literal
 
 # ============================================================
 # 1. Training for one epoch
@@ -16,11 +16,12 @@ def train_one_epoch(
     loss_fn: nn.Module,
     device: torch.device,
     epoch: int | None = None,
+    task: Literal["classification", "regression"] = "classification",
 ):
     model.train()
 
     total_loss = 0.0
-    total_correct = 0
+    total_metric = 0.0
     total_samples = 0
 
     progress_bar = tqdm(
@@ -35,34 +36,56 @@ def train_one_epoch(
         labels = labels.to(device)
 
         outputs = model(inputs)
-        if isinstance(outputs, tuple):
-            outputs = outputs[0]  # If model returns (logits, state), take logits for loss
 
+        if isinstance(outputs, tuple):
+            outputs = outputs[0]
+
+        # Important for regression:
+        # outputs shape may be [batch, 1], labels may be [batch]
+        if task == "regression":
+            outputs = outputs.squeeze(-1)
+            labels = labels.float()
+        
         loss = loss_fn(outputs, labels)
 
         optimizer.zero_grad()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
         batch_size = labels.size(0)
         total_loss += loss.item() * batch_size
-
-        preds = outputs.argmax(dim=1)
-        total_correct += (preds == labels).sum().item()
         total_samples += batch_size
 
+        if task == "classification":
+            preds = outputs.argmax(dim=1)
+            metric_value = (preds == labels).sum().item()
+            total_metric += metric_value
+            metric_name = "acc"
+            current_metric = total_metric / total_samples
+
+        elif task == "regression":
+            # Here the meaningful metric is MAE
+            # MAE = mean absolute error
+            batch_mae_sum = torch.abs(outputs - labels).sum().item()
+            total_metric += batch_mae_sum
+            metric_name = "mae"
+            current_metric = total_metric / total_samples
+
+        else:
+            raise ValueError(f"Unknown task: {task}")
+
         current_loss = total_loss / total_samples
-        current_acc = total_correct / total_samples
 
         progress_bar.set_postfix({
             "loss": f"{current_loss:.4f}",
-            "acc": f"{current_acc:.4f}",
+            metric_name: f"{current_metric:.4f}",
         })
 
     avg_loss = total_loss / total_samples
-    accuracy = total_correct / total_samples
+    avg_metric = total_metric / total_samples
 
-    return avg_loss, accuracy
+    return avg_loss, avg_metric
 
 # ============================================================
 # 2. Evaluation
@@ -75,6 +98,7 @@ def evaluate(
     loss_fn: nn.Module,
     device: torch.device,
     epoch: int | None = None,
+    task: Literal["classification", "regression"] = "classification",
 ):
     model.eval()
 
@@ -116,6 +140,31 @@ def evaluate(
 
     return avg_loss, accuracy
 
+@torch.no_grad()
+def inspect_predictions(model, dataloader, device): # For regression tasks, inspect prediction distribution
+    model.eval()
+
+    all_preds = []
+    all_targets = []
+
+    for x, y in dataloader:
+        x = x.to(device)
+        y = y.to(device)
+
+        pred = model(x)
+
+        all_preds.append(pred.cpu())
+        all_targets.append(y.cpu())
+
+    preds = torch.cat(all_preds, dim=0)
+    targets = torch.cat(all_targets, dim=0)
+
+    print("Prediction mean:", preds.mean().item())
+    print("Prediction std: ", preds.std().item())
+    print("Target mean:    ", targets.mean().item())
+    print("Target std:     ", targets.std().item())
+    print("Constant-mean baseline MSE:",
+          ((targets - targets.mean()) ** 2).mean().item())
 # ============================================================
 # 3. Full training loop
 # ============================================================
@@ -128,6 +177,7 @@ def fit(
     loss_fn: nn.Module,
     device: torch.device,
     num_epochs: int,
+    task: Literal["classification", "regression"] = "classification",
 ):
     model.to(device)
 
@@ -149,6 +199,7 @@ def fit(
             loss_fn=loss_fn,
             device=device,
             epoch=epoch,
+            task=task
         )
 
         val_loss, val_acc = evaluate(
@@ -157,6 +208,7 @@ def fit(
             loss_fn=loss_fn,
             device=device,
             epoch=epoch,
+            task=task
         )
 
         history["train_loss"].append(train_loss)

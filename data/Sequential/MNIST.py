@@ -4,7 +4,7 @@ from torchvision import datasets, transforms
 
 
 def get_seq_mnist_loaders(
-    data_dir="./data",
+    data_dir="./data/datasets",
     batch_size=128,
     num_workers=2,
     squeeze = True,  # Whether to squeeze the channel dimension (1, 28, 28) -> (28, 28)

@@ -1,6 +1,6 @@
 import torch
 from torch.utils.data import Dataset, DataLoader, random_split
-
+import torch.nn.functional as F
 
 class ParityDataset(Dataset):
     def __init__(self, num_samples=10_000, seq_len=20):
@@ -32,6 +32,378 @@ def get_parity_dataloaders(
         dataset,
         [train_size, val_size],
         generator=generator,
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+    )
+
+    return train_loader, val_loader
+
+
+class AssociativeRecallDataset(Dataset):
+    """
+    Key-value associative recall dataset.
+
+    Each sample contains:
+        [K_a, V_x, K_b, V_y, ..., QUERY, K_q]
+
+    Target:
+        V corresponding to K_q
+
+    Example:
+        input:  K12 V5 K3 V8 K20 V1 QUERY K3
+        target: V8
+
+    Token layout:
+        keys:   0 ... num_keys - 1
+        values: num_keys ... num_keys + num_values - 1
+        QUERY:  num_keys + num_values
+        PAD:    num_keys + num_values + 1
+    """
+
+    def __init__(
+        self,
+        num_samples: int,
+        num_pairs: int = 8,
+        num_keys: int = 32,
+        num_values: int = 32,
+        seed: int | None = None,
+    ):
+        super().__init__()
+
+        assert num_pairs <= num_keys, "num_pairs must be <= num_keys"
+
+        self.num_samples = num_samples
+        self.num_pairs = num_pairs
+        self.num_keys = num_keys
+        self.num_values = num_values
+
+        self.query_token = num_keys + num_values
+        self.pad_token = num_keys + num_values + 1
+        self.vocab_size = num_keys + num_values + 2
+
+        self.seq_len = 2 * num_pairs + 2
+
+        self.generator = torch.Generator()
+        if seed is not None:
+            self.generator.manual_seed(seed)
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, idx):
+        # Sample unique keys
+        keys = torch.randperm(
+            self.num_keys,
+            generator=self.generator,
+        )[: self.num_pairs]
+
+        # Sample values, values do not need to be unique
+        values = torch.randint(
+            low=0,
+            high=self.num_values,
+            size=(self.num_pairs,),
+            generator=self.generator,
+        )
+
+        # Choose one key to query
+        query_pair_idx = torch.randint(
+            low=0,
+            high=self.num_pairs,
+            size=(1,),
+            generator=self.generator,
+        ).item()
+
+        query_key = keys[query_pair_idx]
+        target_value = values[query_pair_idx]
+
+        # Shift value token IDs so keys and values occupy different ranges
+        value_tokens = values + self.num_keys
+
+        # Build sequence: K1 V1 K2 V2 ... QUERY Kq
+        sequence = []
+        for i, (k, v) in enumerate(zip(keys, value_tokens)):
+            sequence.append(k.item())
+            sequence.append(v.item())
+        sequence.append(self.query_token)
+        sequence.append(query_key.item())
+
+        x = torch.tensor(sequence, dtype=torch.long)
+        # Target is value class index, not token ID.
+        # So target is in range [0, num_values - 1].
+        y = target_value.long()
+
+        return x, y
+    
+def get_associative_recall_dataloaders(
+    num_samples=10_000,
+    num_pairs=8,
+    num_keys=32,
+    num_values=32,
+    batch_size=64,
+    train_ratio=0.8,
+    seed=42,
+):
+    dataset = AssociativeRecallDataset(
+        num_samples=num_samples,
+        num_pairs=num_pairs,
+        num_keys=num_keys,
+        num_values=num_values,
+        seed=seed,
+    )
+
+    train_size = int(train_ratio * num_samples)
+    val_size = num_samples - train_size
+
+    generator = torch.Generator().manual_seed(seed)
+
+    train_dataset, val_dataset = random_split(
+        dataset,
+        [train_size, val_size],
+        generator=generator,
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+    )
+
+    return train_loader, val_loader
+
+def get_asscoiative_recall_generalization_test(num_pairs=64, num_keys=32, num_values=32):
+    """
+    Generate a test set with different number of pairs than the training set to test generalization to different sequence lengths.
+    """
+    # For example, if training is done on num_pairs=8, we can test on num_pairs=12 or num_pairs=4.
+    # This will create a test set with num_pairs=12, which is longer than the training sequence length.
+    dataset = AssociativeRecallDataset(
+        num_samples=1000,
+        num_pairs=num_pairs,
+        num_keys=num_keys,
+        num_values=num_values,
+        seed=123,
+    )
+    return DataLoader(
+        dataset,
+        batch_size=64,
+        shuffle=False,
+    )
+
+
+class AddingProblemDataset(Dataset):
+    def __init__(self, num_samples: int, seq_len: int, seed: int | None = None):
+        super().__init__()
+
+        self.num_samples = num_samples
+        self.seq_len = seq_len
+
+        generator = torch.Generator()
+        if seed is not None:
+            generator.manual_seed(seed)
+
+        values = torch.rand(num_samples, seq_len, generator=generator)
+        markers = torch.zeros(num_samples, seq_len)
+
+        first_pos = torch.randint(
+            low=0,
+            high=seq_len // 2,
+            size=(num_samples,),
+            generator=generator,
+        )
+
+        second_pos = torch.randint(
+            low=seq_len // 2,
+            high=seq_len,
+            size=(num_samples,),
+            generator=generator,
+        )
+
+        batch_idx = torch.arange(num_samples)
+
+        markers[batch_idx, first_pos] = 5.0
+        markers[batch_idx, second_pos] = 5.0
+
+        self.x = torch.stack([values, markers], dim=-1)
+        self.y = values[batch_idx, first_pos] + values[batch_idx, second_pos]
+        self.y = self.y.unsqueeze(-1)
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, idx):
+        return self.x[idx], self.y[idx]
+
+
+def get_adding_problem_dataloaders(
+    batch_size: int = 128,
+    seq_len: int = 100,
+    train_samples: int = 20_000,
+    val_samples: int = 5_000,
+):
+    train_dataset = AddingProblemDataset(
+        num_samples=train_samples,
+        seq_len=seq_len,
+        seed=0,
+    )
+
+    val_dataset = AddingProblemDataset(
+        num_samples=val_samples,
+        seq_len=seq_len,
+        seed=1,
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+    )
+
+    return train_loader, val_loader
+
+
+class DelayedMarkedRecallDataset(Dataset):
+    """
+    Sequence classification task.
+
+    Input at each step:
+        [one-hot symbol, marker bit]
+
+    Target:
+        symbol at the marked position.
+
+    Example:
+        symbols:  3  7  1  8  2  5 ...
+        marker:   0  1  0  0  0  0 ...
+        target:   7
+    """
+
+    def __init__(
+        self,
+        num_samples: int,
+        seq_len: int,
+        num_classes: int = 10,
+        marker_position: str = "first_half",
+        distractors: bool = True,
+        seed: int | None = None,
+    ):
+        super().__init__()
+
+        self.num_samples = num_samples
+        self.seq_len = seq_len
+        self.num_classes = num_classes
+
+        generator = torch.Generator()
+        if seed is not None:
+            generator.manual_seed(seed)
+
+        if distractors:
+            # Random symbol at every time step
+            symbols = torch.randint(
+                low=0,
+                high=num_classes,
+                size=(num_samples, seq_len),
+                generator=generator,
+            )
+        else:
+            # Only the marked position contains a symbol.
+            # Other positions are zero-class blanks.
+            symbols = torch.zeros(num_samples, seq_len, dtype=torch.long)
+
+        if marker_position == "first_half":
+            pos = torch.randint(
+                low=0,
+                high=seq_len // 2,
+                size=(num_samples,),
+                generator=generator,
+            )
+        elif marker_position == "anywhere":
+            pos = torch.randint(
+                low=0,
+                high=seq_len,
+                size=(num_samples,),
+                generator=generator,
+            )
+        else:
+            raise ValueError(marker_position)
+
+        batch_idx = torch.arange(num_samples)
+
+        # If no distractors, choose the actual remembered class only at marked position.
+        if not distractors:
+            remembered_symbols = torch.randint(
+                low=0,
+                high=num_classes,
+                size=(num_samples,),
+                generator=generator,
+            )
+            symbols[batch_idx, pos] = remembered_symbols
+
+        targets = symbols[batch_idx, pos]  # [N]
+
+        # One-hot encode symbols: [N, T, C]
+        symbol_one_hot = F.one_hot(symbols, num_classes=num_classes).float()
+
+        # Marker channel: [N, T, 1]
+        markers = torch.zeros(num_samples, seq_len, 1)
+        markers[batch_idx, pos, 0] = 1.0
+
+        # Final input: [N, T, C + 1]
+        self.x = torch.cat([symbol_one_hot, markers], dim=-1)
+
+        # Target: [N], dtype long for CrossEntropyLoss
+        self.y = targets.long()
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, idx):
+        return self.x[idx], self.y[idx]
+
+
+def get_delayed_recall_dataloaders(
+    batch_size: int = 128,
+    seq_len: int = 100,
+    num_classes: int = 10,
+    train_samples: int = 20_000,
+    val_samples: int = 5_000,
+    distractors: bool = True,
+):
+    train_dataset = DelayedMarkedRecallDataset(
+        num_samples=train_samples,
+        seq_len=seq_len,
+        num_classes=num_classes,
+        distractors=distractors,
+        seed=0,
+    )
+
+    val_dataset = DelayedMarkedRecallDataset(
+        num_samples=val_samples,
+        seq_len=seq_len,
+        num_classes=num_classes,
+        distractors=distractors,
+        seed=1,
     )
 
     train_loader = DataLoader(

@@ -310,7 +310,7 @@ def delayed_marked_recall_test():
                 if "bias" in name:
                     hidden_dim = param.shape[0] // 4
                     param.data[hidden_dim:2 * hidden_dim].fill_(1.0)
-    num_classes = 10
+    num_classes = 20
     train_loader, val_loader = get_delayed_recall_dataloaders(
         batch_size=128,
         seq_len=100,
@@ -339,26 +339,27 @@ def delayed_marked_recall_test():
         #     hidden_dim=128,
         #     num_classes=num_classes,
         # ),
-        # "Transformer": TransformerClassifier(
-        #     score_fn=ScaledDotProductScore(head_dim=32),
-        #     vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
-        #     seq_len=100,
-        #     emb_dim=2,
-        #     num_heads=1,
-        #     ff_dim=128,
-        #     num_layers=2,
-        #     num_classes=num_classes,
-        # ),
+        "Transformer": TransformerClassifier(
+            score_fn=ScaledDotProductScore(head_dim=32),
+            vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
+            seq_len=100,
+            emb_dim=num_classes + 1, # one-hot encoding of input token + mask token
+            num_heads=1,
+            ff_dim=128,
+            num_layers=2,
+            num_classes=num_classes,
+        ),
         #"myLSTM": RNNClassifier(LSTMLayer(d_in=2, d_hidden=128, batch_first=True), hidden_dim=128, num_classes=10),
         #"myGRU":RNNClassifier(GRULayer(d_in=28, d_hidden=128, batch_first=True), hidden_dim=128, num_classes=10)
     }
 
-    num_epochs = 10
+    num_epochs = 50
     loss_fn = nn.CrossEntropyLoss()
     results = {}
 
     for name, model in models.items():
-        init_recurrent_model(model)
+        if name in ["RNN", "LSTM", "GRU"]:
+            init_recurrent_model(model)
         model = model.to(device)
 
         optimizer = torch.optim.Adam(
@@ -366,7 +367,7 @@ def delayed_marked_recall_test():
             lr=3e-3,
         )
 
-        print(f"\nTraining {name} on Adding Problem")
+        print(f"\nTraining {name} on delayed Marked Recall Problem")
 
         start = time.time()
 
@@ -390,7 +391,7 @@ def delayed_marked_recall_test():
         )
 
         end = time.time()
-
+        plot_history(history, title=f"{name} on Delayed Marked Recall", save_path=f"plots/{name}_delayed_marked_recall_history.png")
         print(f"Training Time: {end - start:.4f} seconds")
         print(f"Final Eval Loss: {eval_loss:.6f} | Final Eval Acc: {eval_acc:.4f}")
 

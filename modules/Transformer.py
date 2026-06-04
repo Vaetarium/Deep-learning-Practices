@@ -29,6 +29,56 @@ class ScaledDotProductScore(AttentionScoreFunction):
     def forward(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         return torch.matmul(q, k.transpose(-2, -1)) / self.scale
 
+
+class NormalizedDotProductScore(AttentionScoreFunction):
+    def __init__(self, init_temperature: float = 10.0, eps: float = 1e-8):
+        super().__init__()
+        self.log_temperature = nn.Parameter(torch.log(torch.tensor(init_temperature)))
+        self.eps = eps
+
+    def forward(self, q, k):
+        q = F.normalize(q, p=2, dim=-1, eps=self.eps)
+        k = F.normalize(k, p=2, dim=-1, eps=self.eps)
+        return self.log_temperature.exp() * torch.matmul(q, k.transpose(-2, -1))
+    
+
+class NegativeSquaredDistanceScore(AttentionScoreFunction):
+    """
+    Distance-based attention score.
+
+    score(q_i, k_j) = - ||q_i - k_j||^2
+
+    Input:
+        q: (B, H, T_q, D_h)
+        k: (B, H, T_k, D_h)
+
+    Output:
+        scores: (B, H, T_q, T_k)
+    """
+
+    def __init__(self, temperature: float = 1.0):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        # q_norm: (B, H, T_q, 1)
+        q_norm = (q ** 2).sum(dim=-1, keepdim=True)
+
+        # k_norm: (B, H, 1, T_k)
+        k_norm = (k ** 2).sum(dim=-1).unsqueeze(-2)
+
+        # qk: (B, H, T_q, T_k)
+        qk = torch.matmul(q, k.transpose(-2, -1))
+
+        # ||q - k||^2 = ||q||^2 + ||k||^2 - 2 q^T k
+        dist_sq = q_norm + k_norm - 2.0 * qk
+
+        # Negative distance: smaller distance -> larger score
+        scores = -dist_sq / self.temperature
+
+        return scores
+    
+    
 class CosineAttentionScore(AttentionScoreFunction):
     def __init__(self, temperature: float = 1.0, eps: float = 1e-8):
         super().__init__()
@@ -173,7 +223,7 @@ class MultiHeadAttention(nn.Module):
 
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None, return_attn_weights: bool = False):
         """
         x:
             (B, T, d_model)
@@ -215,6 +265,8 @@ class MultiHeadAttention(nn.Module):
 
         out = self.out_proj(context)
 
+        if return_attn_weights:
+            return out, attn_weights
         return out
     
 class SelfAttentionBlock(nn.Module):
@@ -231,10 +283,14 @@ class SelfAttentionBlock(nn.Module):
         self.norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None):
-        attn_out = self.mha(x, mask)
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None, return_attn_weights: bool = False):
+        attn_out = self.mha(x, mask, return_attn_weights=return_attn_weights)
+        if return_attn_weights:
+            attn_out, attn_weights = attn_out
         out = x + self.dropout(attn_out)
         out = self.norm(out)
+        if return_attn_weights:
+            return out, attn_weights
         return out
 
 class SinusoidalPositionalEncoding(nn.Module):
@@ -299,13 +355,18 @@ class TransformerEncoderLayer(nn.Module):
             nn.Linear(dim_feedforward, d_model),
         )
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None):
-        attn_out = self.self_attn(self.norm1(x), mask)
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None, return_attn_weights=False):
+        if return_attn_weights:
+            attn_out, attn_weights = self.self_attn(self.norm1(x), mask, return_attn_weights=True)
+        else:
+            attn_out = self.self_attn(self.norm1(x), mask)
         x = x + self.dropout1(attn_out)
 
         ffn_out = self.ffn(self.norm2(x))
         x = x + self.dropout2(ffn_out)
 
+        if return_attn_weights:
+            return x, attn_weights
         return x
     
 class TransformerClassifier(nn.Module):
@@ -334,7 +395,7 @@ class TransformerClassifier(nn.Module):
                 TransformerEncoderLayer(
             d_model=emb_dim,
             num_heads=num_heads,
-            score_fn=score_fn,
+            score_fn=score_fn, # TODO: should seperate learnable parameters of score_fn (if exists) for different layers
             dim_feedforward=ff_dim,
             dropout=0.0,
         )
@@ -344,7 +405,7 @@ class TransformerClassifier(nn.Module):
 
         self.out = nn.Linear(emb_dim, num_classes)
 
-    def forward(self, x):
+    def forward(self, x, return_attn_weights=False):
         if x.dtype != torch.long and x.dtype != torch.int:
             z = x  # Skip embedding if input is already continuous
             assert z.dim() == 3 and z.size(2) == self.emb.embedding_dim, f"Expected input shape (B, T, emb_dim({self.emb.embedding_dim})) when not using embedding layer, got {z.shape}"
@@ -352,9 +413,75 @@ class TransformerClassifier(nn.Module):
             z = self.emb(x) * math.sqrt(self.emb.embedding_dim)
         z = self.pos_enc(z)
 
+        attn_weights = []
         for layer in self.encoder:
-            z = layer(z)
+            if return_attn_weights:
+                z, attn_weight = layer(z, return_attn_weights=True)
+                attn_weights.append(attn_weight)
+            else:
+                z = layer(z)
 
         cls = z[:, -1]
+        if return_attn_weights:
+            return self.out(cls), attn_weights
         return self.out(cls)
     
+class SlotTransformerClassifier(nn.Module):
+    def __init__(
+        self,
+        score_fn,
+        num_keys: int,
+        num_values: int,
+        seq_len: int,
+        emb_dim: int = 128,
+        num_heads: int = 4,
+        ff_dim: int = 512,
+        num_layers: int = 2,
+    ):
+        super().__init__()
+
+        self.key_emb = nn.Embedding(num_keys, emb_dim)
+        self.value_emb = nn.Embedding(num_values + 1, emb_dim)  # + NULL
+        self.type_emb = nn.Embedding(2, emb_dim)                # memory/query
+
+        self.pos_enc = SinusoidalPositionalEncoding(
+            d_model=emb_dim,
+            max_len=seq_len + 1,
+        )
+
+        self.encoder = nn.ModuleList([
+            TransformerEncoderLayer(
+                d_model=emb_dim,
+                num_heads=num_heads,
+                score_fn=score_fn,
+                dim_feedforward=ff_dim,
+                dropout=0.0,
+            )
+            for _ in range(num_layers)
+        ])
+
+        self.out = nn.Linear(emb_dim, num_values)
+
+    def forward(self, key_ids, value_ids, type_ids, return_attn_weights=False):
+        z = (
+            self.key_emb(key_ids)
+            + self.value_emb(value_ids)
+            + self.type_emb(type_ids)
+        )
+
+        z = z * math.sqrt(z.size(-1))
+        z = self.pos_enc(z)
+
+        attn_weights = []
+        for layer in self.encoder:
+            if return_attn_weights:
+                z, attn_weight = layer(z, return_attn_weights=True)
+                attn_weights.append(attn_weight)
+            else:
+                z = layer(z)
+
+        # Final slot is query slot
+        query_repr = z[:, -1]
+        if return_attn_weights:
+            return self.out(query_repr), attn_weights # Note: attn_weights is a list of attention weights from each layer, each of shape (B, H, T, T)
+        return self.out(query_repr)

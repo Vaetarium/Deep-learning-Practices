@@ -2,11 +2,12 @@ import torch
 from modules.LSTM import LSTMCell, LSTMLayer
 from modules.GRU import GRUCell, GRULayer
 from data.Sequential.MNIST import get_seq_mnist_loaders
-from data.Sequential.synthetic import get_asscoiative_recall_generalization_test, get_adding_problem_dataloaders, get_delayed_recall_dataloaders, get_parity_dataloaders
-from modules.Transformer import TransformerClassifier, ScaledDotProductScore, CosineAttentionScore, BilinearAttentionScore, AdditiveAttentionScore
+from data.Sequential.synthetic import get_slot_associative_recall_dataloaders, get_associative_recall_dataloaders, get_adding_problem_dataloaders, get_delayed_recall_dataloaders, get_parity_dataloaders
+from modules.Transformer import NegativeSquaredDistanceScore, NormalizedDotProductScore, TransformerClassifier, SlotTransformerClassifier, ScaledDotProductScore, CosineAttentionScore, BilinearAttentionScore, AdditiveAttentionScore
 from train_eval import *
 import torch.nn as nn
 import time
+
 
 class RNNClassifier(nn.Module):
     def __init__(
@@ -137,6 +138,7 @@ def mnist_test_rnn():
             task="classification"
         )
         end = time.time()
+        plot_history(history, title=f"{model.rnn.__class__.__name__ if hasattr(model, 'rnn') else model.__class__.__name__} on Sequential MNIST", save_path=f"plots/{model.rnn.__class__.__name__ if hasattr(model, 'rnn') else model.__class__.__name__}_seq_mnist_history.png")
         results[model.rnn.__class__.__name__ if hasattr(model, 'rnn') else model.__class__.__name__] = {
             "eval_loss": eval_loss,
             "eval_acc": eval_acc,
@@ -184,6 +186,7 @@ def mnist_test_trafo():
             device=device,
             num_epochs=num_epochs,
         )
+        plot_history(history, title=f"{score_fn.__class__.__name__} on Sequential MNIST", save_path=f"plots/{score_fn.__class__.__name__}_seq_mnist_history.png")
         eval_loss, eval_acc = evaluate(
             model=model,
             dataloader=val_loader,
@@ -484,8 +487,9 @@ def compare_transformer_classifier_associative_recall():
     results = {}
     for score_fn in [ScaledDotProductScore(head_dim=head_dim), 
                      CosineAttentionScore(), 
-                     BilinearAttentionScore(num_heads=num_heads, head_dim=head_dim), 
-                     AdditiveAttentionScore(num_heads=num_heads, head_dim=head_dim, hidden_dim=64)]:
+                     #BilinearAttentionScore(num_heads=num_heads, head_dim=head_dim), 
+                     #AdditiveAttentionScore(num_heads=num_heads, head_dim=head_dim, hidden_dim=64)
+                     ]:
         model =  TransformerClassifier(
         score_fn=score_fn,
         vocab_size=vocab_size,
@@ -524,15 +528,91 @@ def compare_transformer_classifier_associative_recall():
             "eval_acc": eval_acc,
             "training_time": end - start,
         }
+        plot_history(history, title=f"{score_fn.__class__.__name__} on Associative Recall", save_path=f"plots/trafo_test/{score_fn.__class__.__name__}_associative_recall_history.png")
         print(f"Training Time: {end - start:.4f} seconds")
         print(f"Final Eval Loss: {eval_loss:.4f} | Final Eval Acc: {eval_acc:.4f}")
     print("\n\nSummary of Results:")
     print_results(results)
 
+def compare_transformer_classifier_associative_recall_slot():
+    num_epochs = 20
+    d_model = 128
+    head_dim = 32
+    num_heads = 4
+
+    num_values = 64
+    num_keys = 64
+    num_pairs = 30
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    train_loader, val_loader = get_slot_associative_recall_dataloaders(num_samples=10_000, num_keys=num_keys, num_values=num_values,
+                                                                  num_pairs=num_pairs, batch_size=64) #vocab_size = num_keys + num_values + 2
+    vocab_size = num_keys + num_values + 2
+    loss_fn = nn.CrossEntropyLoss()
+
+    results = {}
+    for score_fn in [ScaledDotProductScore(head_dim=head_dim), 
+                     NegativeSquaredDistanceScore(temperature=1.0),
+                     NormalizedDotProductScore(init_temperature=10, eps=1e-6),
+                     CosineAttentionScore(), 
+                     BilinearAttentionScore(num_heads=num_heads, head_dim=head_dim), 
+                     #AdditiveAttentionScore(num_heads=num_heads, head_dim=head_dim, hidden_dim=128)
+                     ]:
+        model =  SlotTransformerClassifier(
+        score_fn=score_fn,
+        num_keys=num_keys,
+        num_values=num_values,# predict the value token corresponding to query key, so num_classes = num_values
+        seq_len=128,
+        emb_dim=d_model,
+        num_heads=num_heads,
+        ff_dim=d_model * 4,
+        num_layers=3,
+    )
+        optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=1e-3,
+        weight_decay=1e-4,)
+        print(f"Training {score_fn.__class__.__name__} on associative recall Dataset")
+        model.to(device)
+        start = time.time()
+        model, history = fit(
+            model=model,
+            train_loader=train_loader,
+            val_loader=val_loader,
+            optimizer=optimizer,
+            loss_fn=loss_fn,
+            device=device,
+            num_epochs=num_epochs,
+        )
+        plot_attention_heatmap(
+            model=model,
+            dataloader=val_loader,
+            device=device,
+            sample_idx=0,
+            head_idx=None, #  Mean of all heads
+            title="Attention weights-{}".format(f" ({score_fn.__class__.__name__})"),
+            save_path=f"plots/trafo_test/attention_map/{score_fn.__class__.__name__}_associative_recall_attention_heatmap.png"
+        )
+        eval_loss, eval_acc = evaluate(
+            model=model,
+            dataloader=val_loader,
+            loss_fn=loss_fn,
+            device=device,
+        )
+        end = time.time()
+        results[score_fn.__class__.__name__] = {
+            "eval_loss": eval_loss,
+            "eval_acc": eval_acc,
+            "training_time": end - start,
+        }
+        plot_history(history, title=f"{score_fn.__class__.__name__} on Slot Associative Recall", save_path=f"plots/trafo_test/{score_fn.__class__.__name__}_associative_recall_history.png")
+        print(f"Training Time: {end - start:.4f} seconds")
+        print(f"Final Eval Loss: {eval_loss:.4f} | Final Eval Acc: {eval_acc:.4f}")
+    print("\n\nSummary of Results:")
+    print_results(results)
 
 # adding_problem_test()
-delayed_marked_recall_test()
-# mnist_test_rnn()
-# compare_transformer_classifier_associative_recall()
-
 # parity_test()
+# mnist_test_rnn()
+compare_transformer_classifier_associative_recall_slot()
+# delayed_marked_recall_test()
+

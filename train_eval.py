@@ -1,4 +1,7 @@
 import copy
+import math
+import os
+import os
 from typing import Literal
 
 import torch
@@ -97,10 +100,13 @@ def train_one_epoch(
     )
 
     for inputs, labels in progress_bar:
-        inputs = inputs.to(device)
+        if isinstance(inputs, list):
+            inputs = tuple(inp.to(device) for inp in inputs)
+        else:
+            inputs = inputs.to(device)
         labels = labels.to(device)
 
-        outputs = model(inputs)
+        outputs = model(inputs) if isinstance(inputs, torch.Tensor) else model(*inputs)
         outputs = _unwrap_model_output(outputs)
         outputs, labels = _prepare_outputs_and_labels(outputs, labels, task)
 
@@ -162,10 +168,13 @@ def evaluate(
     )
 
     for inputs, labels in progress_bar:
-        inputs = inputs.to(device)
+        if isinstance(inputs, list):
+            inputs = tuple(inp.to(device) for inp in inputs)
+        else:
+            inputs = inputs.to(device)
         labels = labels.to(device)
 
-        outputs = model(inputs)
+        outputs = model(inputs) if isinstance(inputs, torch.Tensor) else model(*inputs)
         outputs = _unwrap_model_output(outputs)
         outputs, labels = _prepare_outputs_and_labels(outputs, labels, task)
 
@@ -336,6 +345,8 @@ def plot_history(history: dict, title: str | None = None, save_path: str | None 
     plt.legend()
     plt.grid(True)
     if save_path:
+        if os.path.dirname(save_path) and not os.path.exists(os.path.dirname(save_path)):
+            os.makedirs(os.path.dirname(save_path))
         plt.savefig(save_path + "_loss.png")
     else:
         plt.show()
@@ -350,12 +361,227 @@ def plot_history(history: dict, title: str | None = None, save_path: str | None 
     plt.legend()
     plt.grid(True)
     if save_path:
+        if os.path.dirname(save_path) and not os.path.exists(os.path.dirname(save_path)):
+            os.makedirs(os.path.dirname(save_path))
         plt.savefig(save_path + "_metric.png")
     else:
         plt.show()
 
 # ============================================================
-# 6. Example usage
+# 6. Plot attention heatmap
+# ============================================================
+
+@torch.no_grad()
+def plot_attention_heatmap(
+    model: nn.Module,
+    dataloader: DataLoader,
+    device: torch.device,
+    sample_idx: int = 0,
+    head_idx: int | None = 0,
+    token_labels: list[str] | None = None,
+    title: str | None = None,
+    save_path: str | None = None,
+):
+    """Plot attention score heatmap for one sample after training.
+
+    Assumes the model returns:
+        outputs, attention_weights
+
+    where attention_weights is either:
+        [batch, heads, query_len, key_len]
+    or:
+        [batch, query_len, key_len]
+
+    Args:
+        model: trained model
+        dataloader: validation/test dataloader
+        device: torch device
+        sample_idx: which sample inside the first batch to visualize
+        head_idx: which attention head to visualize.
+                  If None and attention has multiple heads, average over heads.
+        token_labels: optional labels for x/y ticks
+        title: optional plot title
+    """
+    import matplotlib.pyplot as plt
+
+    model.eval()
+
+    batch = next(iter(dataloader))
+    inputs, labels = batch
+    sample_input = [inp[sample_idx] for inp in inputs] if isinstance(inputs, list) else inputs[sample_idx]
+    print(f"inputs is: {sample_input}, labels is: {labels[sample_idx]}")
+    if isinstance(inputs, list):
+        inputs = tuple(inp.to(device) for inp in inputs)
+    else:
+        inputs = inputs.to(device)
+
+
+    outputs = model(inputs, return_attn_weights=True) if isinstance(inputs, torch.Tensor) else model(*inputs, return_attn_weights=True)
+
+    if not isinstance(outputs, tuple) or len(outputs) < 2:
+        raise ValueError(
+            "Expected model to return (logits, attention_weights). "
+            "You may need to modify your model forward() method."
+        )
+
+    _, attn_weights = outputs
+    
+    if isinstance(attn_weights, list):
+        attn_matrices = []
+
+        for attn in attn_weights:
+            attn = attn.detach().cpu()
+
+            if attn.dim() == 4:
+                if head_idx is None:
+                    attn_matrix = attn[sample_idx].mean(dim=0)
+                else:
+                    attn_matrix = attn[sample_idx, head_idx]
+            elif attn.dim() == 3:
+                attn_matrix = attn[sample_idx]
+            else:
+                raise ValueError(f"Unexpected attention shape: {attn.shape}")
+
+            attn_matrices.append(attn_matrix)
+
+        vmax = max(matrix.max().item() for matrix in attn_matrices)
+        num_layers = len(attn_weights)
+
+        # Choose a nice grid size
+        num_cols = min(4, num_layers)
+        num_rows = math.ceil(num_layers / num_cols)
+        fig, axes = plt.subplots(
+            num_rows,
+            num_cols,
+            figsize=(4 * num_cols, 3.5 * num_rows),
+            squeeze=False,
+        )
+
+        last_im = None
+        for layer_idx, attn in enumerate(attn_weights):
+            row = layer_idx // num_cols
+            col = layer_idx % num_cols
+            ax = axes[row][col]
+
+            attn = attn.detach().cpu()
+
+            # Case 1: [batch, heads, query_len, key_len]
+            if attn.dim() == 4:
+                if head_idx is None:
+                    attn_matrix = attn[sample_idx].mean(dim=0)
+                    head_name = "avg heads"
+                else:
+                    attn_matrix = attn[sample_idx, head_idx]
+                    head_name = f"head {head_idx}"
+
+            # Case 2: [batch, query_len, key_len]
+            elif attn.dim() == 3:
+                attn_matrix = attn[sample_idx]
+                head_name = "single head"
+
+            else:
+                raise ValueError(
+                    f"Unexpected attention shape at layer {layer_idx}: {attn.shape}"
+                )
+
+            last_im = ax.imshow(
+                        attn_matrix,
+                        aspect="auto",
+                        vmin=0.0,
+                        vmax=vmax,
+                    )
+            ax.set_title(f"Layer {layer_idx} ({head_name})")
+            ax.set_xlabel("Key position")
+            ax.set_ylabel("Query position")
+
+            if token_labels is not None:
+                seq_len = len(token_labels)
+                ax.set_xticks(range(seq_len))
+                ax.set_xticklabels(token_labels, rotation=90)
+                ax.set_yticks(range(seq_len))
+                ax.set_yticklabels(token_labels)
+
+        # Hide unused subplots
+        for layer_idx in range(num_layers, num_rows * num_cols):
+            row = layer_idx // num_cols
+            col = layer_idx % num_cols
+            axes[row][col].axis("off")
+
+        if title is not None:
+            fig.suptitle(title, fontsize=14)
+
+        fig.subplots_adjust(
+            right=0.88,
+            top=0.82,
+            wspace=0.25,
+            hspace=0.35,
+        )
+
+        cbar_ax = fig.add_axes([0.90, 0.20, 0.015, 0.60])
+
+        if last_im is not None:
+            fig.colorbar(
+                last_im,
+                cax=cbar_ax,
+                label="Attention weight",
+            )
+        if save_path:
+            if os.path.dirname(save_path) and not os.path.exists(os.path.dirname(save_path)):
+                os.makedirs(os.path.dirname(save_path))
+            plt.savefig(save_path + "_attention.png")
+        else:
+            plt.show()
+        return # We are done if we plotted all layers
+    # Move attention to CPU
+    attn = attn.detach().cpu()
+
+    # Case 1: [batch, heads, query_len, key_len]
+    if attn.dim() == 4:
+        if head_idx is None:
+            attn_matrix = attn[sample_idx].mean(dim=0)
+            head_name = "mean over heads"
+        else:
+            attn_matrix = attn[sample_idx, head_idx]
+            head_name = f"head {head_idx}"
+
+    # Case 2: [batch, query_len, key_len]
+    elif attn.dim() == 3:
+        attn_matrix = attn[sample_idx]
+        head_name = "single-head attention"
+
+    else:
+        raise ValueError(
+            f"Unexpected attention shape: {attn.shape}. "
+            "Expected [batch, heads, query_len, key_len] or [batch, query_len, key_len]."
+        )
+
+    plt.figure(figsize=(7, 6))
+    plt.imshow(attn_matrix, aspect="auto")
+    plt.colorbar(label="Attention weight")
+
+    plt.xlabel("Key position")
+    plt.ylabel("Query position")
+
+    if token_labels is not None:
+        seq_len = len(token_labels)
+        plt.xticks(range(seq_len), token_labels, rotation=90)
+        plt.yticks(range(seq_len), token_labels)
+
+    if title is None:
+        plt.title(f"Attention heatmap ({head_name})")
+    else:
+        plt.title(f"{title} ({head_name})")
+
+    plt.tight_layout()
+    if save_path:
+        if os.path.dirname(save_path) and not os.path.exists(os.path.dirname(save_path)):
+            os.makedirs(os.path.dirname(save_path))
+        plt.savefig(save_path + "_attention.png")
+    else:
+        plt.show()
+
+# ============================================================
+# 7. Example usage
 # ============================================================
 
 # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

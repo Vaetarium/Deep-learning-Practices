@@ -510,3 +510,166 @@ def get_delayed_recall_dataloaders(
     )
 
     return train_loader, val_loader
+
+
+class MultiMarkedFirstRecallDataset(Dataset):
+    """
+    Sequence classification task.
+
+    Input at each step:
+        [one-hot symbol, marker bit]
+
+    Target:
+        symbol at the first marked position.
+
+    Example:
+        symbols:  3  7  1  8  2  5
+        marker:   0  1  0  1  0  1
+        target:   7
+    """
+
+    def __init__(
+        self,
+        num_samples: int,
+        seq_len: int,
+        num_classes: int = 10,
+        num_markers: int = 4,
+        marker_position: str = "anywhere",
+        distractors: bool = True,
+        seed: int | None = None,
+    ):
+        super().__init__()
+
+        assert 1 <= num_markers <= seq_len
+
+        self.num_samples = num_samples
+        self.seq_len = seq_len
+        self.num_classes = num_classes
+        self.num_markers = num_markers
+
+        generator = torch.Generator()
+        if seed is not None:
+            generator.manual_seed(seed)
+
+        if distractors:
+            symbols = torch.randint(
+                low=0,
+                high=num_classes,
+                size=(num_samples, seq_len),
+                generator=generator,
+            )
+        else:
+            symbols = torch.zeros(num_samples, seq_len, dtype=torch.long)
+
+        if marker_position == "anywhere":
+            candidate_len = seq_len
+        elif marker_position == "first_half":
+            candidate_len = seq_len // 2
+        else:
+            raise ValueError(marker_position)
+
+        if num_markers > candidate_len:
+            raise ValueError(
+                f"num_markers={num_markers} cannot be larger than "
+                f"candidate_len={candidate_len}"
+            )
+
+        # Sample unique marked positions per sequence.
+        # Shape: [N, K]
+        marked_positions = torch.empty(
+            num_samples,
+            num_markers,
+            dtype=torch.long,
+        )
+
+        for i in range(num_samples):
+            marked_positions[i] = torch.randperm(
+                candidate_len,
+                generator=generator,
+            )[:num_markers]
+
+        # Sort positions so the first column is the earliest marked position.
+        marked_positions, _ = marked_positions.sort(dim=1)
+
+        first_marked_pos = marked_positions[:, 0]  # [N]
+
+        batch_idx = torch.arange(num_samples)
+
+        if not distractors:
+            # Give every marked position a random symbol.
+            marked_symbols = torch.randint(
+                low=0,
+                high=num_classes,
+                size=(num_samples, num_markers),
+                generator=generator,
+            )
+
+            row_idx = batch_idx.unsqueeze(1).expand(-1, num_markers)
+            symbols[row_idx, marked_positions] = marked_symbols
+
+        targets = symbols[batch_idx, first_marked_pos]
+
+        symbol_one_hot = F.one_hot(
+            symbols,
+            num_classes=num_classes,
+        ).float()
+
+        markers = torch.zeros(num_samples, seq_len, 1)
+
+        row_idx = batch_idx.unsqueeze(1).expand(-1, num_markers)
+        markers[row_idx, marked_positions, 0] = 1.0
+
+        self.x = torch.cat([symbol_one_hot, markers], dim=-1)
+        self.y = targets.long()
+
+        # Useful for debugging/visualization
+        self.symbols = symbols
+        self.marked_positions = marked_positions
+        self.first_marked_pos = first_marked_pos
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, idx):
+        return self.x[idx], self.y[idx]
+    
+def get_multi_marked_first_recall_dataloaders(
+    batch_size: int = 128,
+    seq_len: int = 100,
+    num_classes: int = 10,
+    num_markers: int = 4,
+    train_samples: int = 20_000,
+    val_samples: int = 5_000,
+    distractors: bool = True,
+):
+    train_dataset = MultiMarkedFirstRecallDataset(
+        num_samples=train_samples,
+        seq_len=seq_len,
+        num_classes=num_classes,
+        num_markers=num_markers,
+        distractors=distractors,
+        seed=0,
+    )
+
+    val_dataset = MultiMarkedFirstRecallDataset(
+        num_samples=val_samples,
+        seq_len=seq_len,
+        num_classes=num_classes,
+        num_markers=num_markers,
+        distractors=distractors,
+        seed=1,
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+    )
+
+    return train_loader, val_loader

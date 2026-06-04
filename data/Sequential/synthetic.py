@@ -186,24 +186,115 @@ def get_associative_recall_dataloaders(
 
     return train_loader, val_loader
 
-def get_asscoiative_recall_generalization_test(num_pairs=64, num_keys=32, num_values=32):
-    """
-    Generate a test set with different number of pairs than the training set to test generalization to different sequence lengths.
-    """
-    # For example, if training is done on num_pairs=8, we can test on num_pairs=12 or num_pairs=4.
-    # This will create a test set with num_pairs=12, which is longer than the training sequence length.
-    dataset = AssociativeRecallDataset(
-        num_samples=1000,
+class SlotAssociativeRecallDataset(torch.utils.data.Dataset):
+    def __init__(
+        self,
+        num_samples: int,
+        num_pairs: int = 8,
+        num_keys: int = 32,
+        num_values: int = 32,
+        seed: int | None = None,
+    ):
+        self.num_samples = num_samples
+        self.num_pairs = num_pairs
+        self.num_keys = num_keys
+        self.num_values = num_values
+
+        self.null_value = num_values
+        self.num_value_tokens = num_values + 1
+
+        self.memory_type = 0
+        self.query_type = 1
+        self.num_types = 2
+
+        self.seq_len = num_pairs + 1
+
+        self.generator = torch.Generator()
+        if seed is not None:
+            self.generator.manual_seed(seed)
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, idx):
+        keys = torch.randperm(
+            self.num_keys,
+            generator=self.generator,
+        )[: self.num_pairs]
+
+        values = torch.randint(
+            low=0,
+            high=self.num_values,
+            size=(self.num_pairs,),
+            generator=self.generator,
+        )
+
+        query_idx = torch.randint(
+            low=0,
+            high=self.num_pairs,
+            size=(1,),
+            generator=self.generator,
+        ).item()
+
+        query_key = keys[query_idx]
+        target_value = values[query_idx]
+
+        # Memory slots + one query slot
+        key_ids = torch.empty(self.seq_len, dtype=torch.long)
+        value_ids = torch.empty(self.seq_len, dtype=torch.long)
+        type_ids = torch.empty(self.seq_len, dtype=torch.long)
+
+        key_ids[: self.num_pairs] = keys
+        value_ids[: self.num_pairs] = values
+        type_ids[: self.num_pairs] = self.memory_type
+
+        key_ids[-1] = query_key
+        value_ids[-1] = self.null_value
+        type_ids[-1] = self.query_type
+
+        return (key_ids, value_ids, type_ids), target_value.long()
+    
+def get_slot_associative_recall_dataloaders(
+    num_samples=10_000,
+    num_pairs=8,
+    num_keys=32,
+    num_values=32,
+    batch_size=64,
+    train_ratio=0.8,
+    seed=42,
+):
+    dataset = SlotAssociativeRecallDataset(
+        num_samples=num_samples,
         num_pairs=num_pairs,
         num_keys=num_keys,
         num_values=num_values,
-        seed=123,
+        seed=seed,
     )
-    return DataLoader(
+
+    train_size = int(train_ratio * num_samples)
+    val_size = num_samples - train_size
+
+    generator = torch.Generator().manual_seed(seed)
+
+    train_dataset, val_dataset = random_split(
         dataset,
-        batch_size=64,
+        [train_size, val_size],
+        generator=generator,
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+    )
+
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
         shuffle=False,
     )
+
+    return train_loader, val_loader
 
 
 class AddingProblemDataset(Dataset):

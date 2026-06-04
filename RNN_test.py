@@ -2,7 +2,7 @@ import torch
 from modules.LSTM import LSTMCell, LSTMLayer
 from modules.GRU import GRUCell, GRULayer
 from data.Sequential.MNIST import get_seq_mnist_loaders
-from data.Sequential.synthetic import get_slot_associative_recall_dataloaders, get_associative_recall_dataloaders, get_adding_problem_dataloaders, get_delayed_recall_dataloaders, get_parity_dataloaders
+from data.Sequential.synthetic import get_multi_marked_first_recall_dataloaders, get_slot_associative_recall_dataloaders, get_associative_recall_dataloaders, get_adding_problem_dataloaders, get_delayed_recall_dataloaders, get_parity_dataloaders
 from modules.Transformer import NegativeSquaredDistanceScore, NormalizedDotProductScore, TransformerClassifier, SlotTransformerClassifier, ScaledDotProductScore, CosineAttentionScore, BilinearAttentionScore, AdditiveAttentionScore
 from train_eval import *
 import torch.nn as nn
@@ -314,22 +314,14 @@ def delayed_marked_recall_test():
                     hidden_dim = param.shape[0] // 4
                     param.data[hidden_dim:2 * hidden_dim].fill_(1.0)
     num_classes = 20
-    train_loader, val_loader = get_delayed_recall_dataloaders(
-        batch_size=128,
-        seq_len=100,
-        train_samples=20_000,
-        val_samples=5_000,
-        num_classes=num_classes,
-        distractors=False,
-    )
 
     models = {
-        "RNN": TorchRNNClassifier(
-            rnn_type="rnn",
-            input_dim=num_classes + 1, # one-hot encoding of input token + mask token
-            hidden_dim=128,
-            num_classes=num_classes,
-        ),
+        # "RNN": TorchRNNClassifier(
+        #     rnn_type="rnn",
+        #     input_dim=num_classes + 1, # one-hot encoding of input token + mask token
+        #     hidden_dim=128,
+        #     num_classes=num_classes,
+        # ),
         "LSTM": TorchRNNClassifier(
             rnn_type="lstm",
             input_dim=num_classes + 1, # one-hot encoding of input token + mask token
@@ -345,18 +337,44 @@ def delayed_marked_recall_test():
         "Transformer": TransformerClassifier(
             score_fn=ScaledDotProductScore(head_dim=32),
             vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
-            seq_len=100,
+            seq_len=128,
             emb_dim=num_classes + 1, # one-hot encoding of input token + mask token
             num_heads=1,
             ff_dim=128,
             num_layers=2,
             num_classes=num_classes,
         ),
+        "Transformer_no_pe": TransformerClassifier(
+            score_fn=ScaledDotProductScore(head_dim=32),
+            vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
+            seq_len=128,
+            emb_dim=num_classes + 1, # one-hot encoding of input token + mask token
+            num_heads=1,
+            ff_dim=128,
+            num_layers=2,
+            num_classes=num_classes,
+            use_positional_encoding=False,
+        ),
         #"myLSTM": RNNClassifier(LSTMLayer(d_in=2, d_hidden=128, batch_first=True), hidden_dim=128, num_classes=10),
         #"myGRU":RNNClassifier(GRULayer(d_in=28, d_hidden=128, batch_first=True), hidden_dim=128, num_classes=10)
     }
-
-    num_epochs = 50
+    train_loader, val_loader = get_delayed_recall_dataloaders(
+        batch_size=128,
+        seq_len=50,
+        train_samples=20_000,
+        val_samples=5_000,
+        num_classes=num_classes,
+        distractors=True,
+    ) if "Transformer" not in models else get_multi_marked_first_recall_dataloaders(
+        batch_size=128,
+        seq_len=100,
+        train_samples=20_000,
+        val_samples=5_000,
+        num_classes=num_classes,
+        num_markers=4,
+        distractors=True,
+    )
+    num_epochs = 10
     loss_fn = nn.CrossEntropyLoss()
     results = {}
 
@@ -370,7 +388,7 @@ def delayed_marked_recall_test():
             lr=3e-3,
         )
 
-        print(f"\nTraining {name} on delayed Marked Recall Problem")
+        print(f"\nTraining {name} on delayed Marked Recall Problem {'(multi-marked first recall version)' if 'Transformer' in models else ''}")
 
         start = time.time()
 
@@ -384,7 +402,16 @@ def delayed_marked_recall_test():
             num_epochs=num_epochs,
             task="classification",
         )
-
+        if "Transformer" in name:
+            plot_attention_heatmap(
+                model=model,
+                dataloader=val_loader,
+                device=device,
+                sample_idx=0,
+                head_idx=None, #  Mean of all heads
+                title="Attention weights-{}".format(f" ({name})"),
+                save_path=f"plots/across_arch_comparisons/attention_map/{name}_delayed_marked_recall_attention_heatmap.png"
+            )
         eval_loss, eval_acc = evaluate(
             model=model,
             dataloader=val_loader,
@@ -394,7 +421,7 @@ def delayed_marked_recall_test():
         )
 
         end = time.time()
-        plot_history(history, title=f"{name} on Delayed Marked Recall", save_path=f"plots/{name}_delayed_marked_recall_history.png")
+        plot_history(history, title=f"{name} on Delayed Marked Recall", save_path=f"plots/across_arch_comparisons/{name}_delayed_marked_recall_history.png")
         print(f"Training Time: {end - start:.4f} seconds")
         print(f"Final Eval Loss: {eval_loss:.6f} | Final Eval Acc: {eval_acc:.4f}")
 
@@ -613,6 +640,6 @@ def compare_transformer_classifier_associative_recall_slot():
 # adding_problem_test()
 # parity_test()
 # mnist_test_rnn()
-compare_transformer_classifier_associative_recall_slot()
-# delayed_marked_recall_test()
+#compare_transformer_classifier_associative_recall_slot()
+delayed_marked_recall_test()
 

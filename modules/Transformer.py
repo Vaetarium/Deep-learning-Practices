@@ -78,7 +78,7 @@ class NegativeSquaredDistanceScore(AttentionScoreFunction):
 
         return scores
     
-    
+
 class CosineAttentionScore(AttentionScoreFunction):
     def __init__(self, temperature: float = 1.0, eps: float = 1e-8):
         super().__init__()
@@ -380,6 +380,7 @@ class TransformerClassifier(nn.Module):
         ff_dim=64,
         num_layers=1,
         num_classes=10,
+        use_positional_encoding=True,
     ):
         super().__init__()
 
@@ -388,7 +389,7 @@ class TransformerClassifier(nn.Module):
         self.pos_enc = SinusoidalPositionalEncoding(
             d_model=emb_dim,
             max_len=seq_len + 1,
-        )
+        ) if use_positional_encoding else nn.Identity()
 
         self.encoder = nn.ModuleList(
             [

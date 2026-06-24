@@ -8,6 +8,7 @@ from train_eval import *
 import torch.nn as nn
 import time
 
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 class RNNClassifier(nn.Module):
     def __init__(
@@ -85,15 +86,12 @@ class TorchRNNClassifier(nn.Module):
 
         return self.classifier(h_last)
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
 def print_results(results):
     print("\n\nSummary of Results:")
     for model_name, metrics in results.items():
         print(f"{model_name}:")
         for metric_name, value in metrics.items():
             print(f"  {metric_name}: {value:.4f}" if isinstance(value, float) else f"  {metric_name}: {value}")
-
 
 
 def mnist_test_rnn():

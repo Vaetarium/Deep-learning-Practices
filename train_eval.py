@@ -72,73 +72,168 @@ def get_metric_name(task: TaskType) -> str:
     raise ValueError(f"Unknown task: {task}")
 
 
-# ============================================================
-# 2. Training for one epoch
-# ============================================================
+def move_to_device(x, device):
+    if isinstance(x, torch.Tensor):
+        return x.to(device)
 
-def train_one_epoch(
-    model: nn.Module,
-    dataloader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    loss_fn: nn.Module,
-    device: torch.device,
-    epoch: int | None = None,
-    task: TaskType = "classification",
-    grad_clip: float | None = 1.0,
+    if isinstance(x, (list, tuple)):
+        return type(x)(move_to_device(item, device) for item in x)
+
+    if isinstance(x, dict):
+        return {k: move_to_device(v, device) for k, v in x.items()}
+
+    # Works for PyTorch Geometric Data / Batch objects
+    if hasattr(x, "to"):
+        return x.to(device)
+
+    return x
+
+
+def unpack_batch(batch):
+    """
+    Converts dataloader output to: inputs, labels
+    """
+
+    # Normal PyTorch case:
+    # dataloader yields (inputs, labels)
+    if isinstance(batch, (list, tuple)) and len(batch) == 2:
+        inputs, labels = batch
+        return inputs, labels
+
+    # PyTorch Geometric case:
+    # dataloader yields one DataBatch object, e.g.
+    # DataBatch(pos=[32768, 3], y=[32], batch=[32768], ptr=[33])
+    if hasattr(batch, "y"):
+        inputs = batch
+        labels = batch.y
+        return inputs, labels
+
+    raise ValueError(f"Unsupported batch format: {type(batch)}")
+
+
+def call_model(model, inputs):
+    if isinstance(inputs, torch.Tensor):
+        return model(inputs)
+
+    if isinstance(inputs, (list, tuple)):
+        return model(*inputs)
+
+    # For PyG DataBatch or custom batch objects
+    return model(inputs)
+
+def run_one_epoch(
+    model,
+    dataloader,
+    loss_fn,
+    device,
+    task,
+    metric_name,
+    optimizer=None,
+    grad_clip=None,
+    epoch=None,
+    desc=None,
 ):
-    model.train()
+    is_train = optimizer is not None
+    if metric_name is None:
+        metric_name = get_metric_name(task)
+    if is_train:
+        model.train()
+    else:
+        model.eval()
 
     total_loss = 0.0
     total_metric = 0.0
     total_samples = 0
-    metric_name = get_metric_name(task)
 
-    progress_bar = tqdm(
-        dataloader,
-        desc=f"Train Epoch {epoch}" if epoch is not None else "Training",
-        leave=False,
-    )
-
-    for inputs, labels in progress_bar:
-        if isinstance(inputs, list):
-            inputs = tuple(inp.to(device) for inp in inputs)
+    if desc is None:
+        if is_train:
+            desc = f"Train Epoch {epoch}" if epoch is not None else "Training"
         else:
-            inputs = inputs.to(device)
-        labels = labels.to(device)
+            desc = "Evaluating"
 
-        outputs = model(inputs) if isinstance(inputs, torch.Tensor) else model(*inputs)
-        outputs = _unwrap_model_output(outputs)
-        outputs, labels = _prepare_outputs_and_labels(outputs, labels, task)
+    progress_bar = tqdm(dataloader, desc=desc, leave=False)
 
-        loss = loss_fn(outputs, labels)
+    # Enables grad only during training
+    with torch.set_grad_enabled(is_train):
+        for batch in progress_bar:
+            inputs, labels = unpack_batch(batch)
 
-        optimizer.zero_grad()
-        loss.backward()
+            inputs = move_to_device(inputs, device)
+            labels = labels.to(device)
 
-        if grad_clip is not None:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+            outputs = call_model(model, inputs)
 
-        optimizer.step()
+            outputs = _unwrap_model_output(outputs)
+            outputs, labels = _prepare_outputs_and_labels(outputs, labels, task)
 
-        batch_size = labels.size(0)
-        total_loss += loss.item() * batch_size
-        total_samples += batch_size
+            loss = loss_fn(outputs, labels)
 
-        metric_sum, _ = _compute_metric_sum(outputs, labels, task)
-        total_metric += metric_sum
+            if is_train:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
 
-        current_loss = total_loss / total_samples
-        current_metric = total_metric / total_samples
+                if grad_clip is not None:
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(),
+                        max_norm=grad_clip,
+                    )
 
-        progress_bar.set_postfix({
-            "loss": f"{current_loss:.4f}",
-            metric_name: f"{current_metric:.4f}",
-        })
+                optimizer.step()
+
+            batch_size = labels.size(0)
+
+            total_loss += loss.item() * batch_size
+            total_samples += batch_size
+
+            # Safer to detach outputs for metrics
+            metric_sum, _ = _compute_metric_sum(
+                outputs.detach(),
+                labels.detach(),
+                task,
+            )
+            total_metric += metric_sum
+
+            current_loss = total_loss / total_samples
+            current_metric = total_metric / total_samples
+
+            progress_bar.set_postfix({
+                "loss": f"{current_loss:.4f}",
+                metric_name: f"{current_metric:.4f}",
+            })
 
     avg_loss = total_loss / total_samples
     avg_metric = total_metric / total_samples
 
     return avg_loss, avg_metric
+
+# ============================================================
+# 2. Training for one epoch
+# ============================================================
+
+
+def train_one_epoch(
+    model,
+    dataloader,
+    loss_fn,
+    optimizer,
+    device,
+    task,
+    metric_name,
+    epoch=None,
+    grad_clip=None,
+):
+    return run_one_epoch(
+        model=model,
+        dataloader=dataloader,
+        loss_fn=loss_fn,
+        optimizer=optimizer,
+        device=device,
+        task=task,
+        metric_name=metric_name,
+        epoch=epoch,
+        grad_clip=grad_clip,
+    )
+
 
 
 # ============================================================
@@ -152,53 +247,20 @@ def evaluate(
     loss_fn: nn.Module,
     device: torch.device,
     epoch: int | None = None,
+    metric_name: str = None,
     task: TaskType = "classification",
 ):
-    model.eval()
-
-    total_loss = 0.0
-    total_metric = 0.0
-    total_samples = 0
-    metric_name = get_metric_name(task)
-
-    progress_bar = tqdm(
-        dataloader,
-        desc=f"Eval Epoch {epoch}" if epoch is not None else "Evaluating",
-        leave=False,
+    return run_one_epoch(
+        model=model,
+        dataloader=dataloader,
+        loss_fn=loss_fn,
+        optimizer=None,
+        device=device,
+        task=task,
+        epoch=epoch,
+        metric_name=metric_name,
+        desc="Evaluating",
     )
-
-    for inputs, labels in progress_bar:
-        if isinstance(inputs, list):
-            inputs = tuple(inp.to(device) for inp in inputs)
-        else:
-            inputs = inputs.to(device)
-        labels = labels.to(device)
-
-        outputs = model(inputs) if isinstance(inputs, torch.Tensor) else model(*inputs)
-        outputs = _unwrap_model_output(outputs)
-        outputs, labels = _prepare_outputs_and_labels(outputs, labels, task)
-
-        loss = loss_fn(outputs, labels)
-
-        batch_size = labels.size(0)
-        total_loss += loss.item() * batch_size
-        total_samples += batch_size
-
-        metric_sum, _ = _compute_metric_sum(outputs, labels, task)
-        total_metric += metric_sum
-
-        current_loss = total_loss / total_samples
-        current_metric = total_metric / total_samples
-
-        progress_bar.set_postfix({
-            "loss": f"{current_loss:.4f}",
-            metric_name: f"{current_metric:.4f}",
-        })
-
-    avg_loss = total_loss / total_samples
-    avg_metric = total_metric / total_samples
-
-    return avg_loss, avg_metric
 
 
 @torch.no_grad()
@@ -275,8 +337,10 @@ def fit(
             device=device,
             epoch=epoch,
             task=task,
+            metric_name=metric_name,
             grad_clip=grad_clip,
         )
+
 
         val_loss, val_metric = evaluate(
             model=model,
@@ -284,6 +348,7 @@ def fit(
             loss_fn=loss_fn,
             device=device,
             epoch=epoch,
+            metric_name=metric_name,
             task=task,
         )
 
@@ -407,6 +472,7 @@ def plot_attention_heatmap(
     model.eval()
 
     batch = next(iter(dataloader))
+    inputs, labels = unpack_batch(batch)
     inputs, labels = batch
     sample_input = [inp[sample_idx] for inp in inputs] if isinstance(inputs, list) else inputs[sample_idx]
     print(f"inputs is: {sample_input}, labels is: {labels[sample_idx]}")

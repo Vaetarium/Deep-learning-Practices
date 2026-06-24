@@ -3,6 +3,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from abc import ABC, abstractmethod
+from typing import List
+
+from torch_geometric.utils import to_dense_batch
 
 class AttentionScoreFunction(nn.Module, ABC):
     """
@@ -208,6 +211,7 @@ class MultiHeadAttention(nn.Module):
         num_heads: int,
         score_fn: AttentionScoreFunction,
         dropout: float = 0.1,
+        self_attention: bool = True,
     ):
         super().__init__()
 
@@ -217,15 +221,22 @@ class MultiHeadAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = d_model // num_heads
         self.score_fn = score_fn
-
-        self.qkv_proj = nn.Linear(d_model, 3 * d_model)
+        self.self_attention = self_attention
+        if self_attention:
+            self.qkv_proj = nn.Linear(d_model, 3 * d_model)
+        else:
+            self.q_proj = nn.Linear(d_model, d_model)
+            self.kv_proj = nn.Linear(d_model, 2 * d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None, return_attn_weights: bool = False):
+    def forward(self, x: torch.Tensor, y: torch.Tensor | None = None, mask: torch.Tensor | None = None, return_attn_weights: bool = False):
         """
         x:
+            (B, T, d_model)
+
+        y:
             (B, T, d_model)
 
         mask:
@@ -236,21 +247,32 @@ class MultiHeadAttention(nn.Module):
                 (B, 1, T, T)
         """
 
-        B, T, _ = x.shape
+        B, T_q, _ = x.shape
 
-        qkv = self.qkv_proj(x)
-        q, k, v = qkv.chunk(3, dim=-1)
+        if self.self_attention:
+            qkv = self.qkv_proj(x)
+            q, k, v = qkv.chunk(3, dim=-1)
+            T_kv = T_q
+        else:
+            assert y is not None, "y must be provided for cross-attention"
 
-        q = q.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+            B_y, T_kv, _ = y.shape
+            assert B_y == B, "x and y must have the same batch size"
 
-        # scores: (B, H, T, T)
+            q = self.q_proj(x)
+            kv = self.kv_proj(y)
+            k, v = kv.chunk(2, dim=-1)
+
+        q = q.view(B, T_q, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, T_kv, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, T_kv, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # scores: [B, H, T_q, T_kv]
         scores = self.score_fn(q, k)
 
         if mask is not None:
             if mask.dim() == 2:
-                # (B, T) -> (B, 1, 1, T)
+                # mask: [B, T_kv] -> [B, 1, 1, T_kv]
                 mask = mask[:, None, None, :]
 
             scores = scores.masked_fill(mask == 0, float("-inf"))
@@ -259,32 +281,35 @@ class MultiHeadAttention(nn.Module):
         attn_weights = self.dropout(attn_weights)
 
         context = torch.matmul(attn_weights, v)
+        # [B, H, T_q, head_dim]
 
         context = context.transpose(1, 2).contiguous()
-        context = context.view(B, T, self.d_model)
+        context = context.view(B, T_q, self.d_model)
 
         out = self.out_proj(context)
-
-        if return_attn_weights:
-            return out, attn_weights
         return out
     
-class SelfAttentionBlock(nn.Module):
+class MultiheadAttentionBlock(nn.Module):
     def __init__(
         self,
         d_model: int,
         num_heads: int,
         score_fn: AttentionScoreFunction,
         dropout: float = 0.1,
+        self_attention: bool = True,
     ):
         super().__init__()
 
-        self.mha = MultiHeadAttention(d_model, num_heads, score_fn, dropout)
+        self.mha = MultiHeadAttention(d_model, num_heads, score_fn, dropout, self_attention)
         self.norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
+        self.self_attention = self_attention
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None, return_attn_weights: bool = False):
-        attn_out = self.mha(x, mask, return_attn_weights=return_attn_weights)
+    def forward(self, x: torch.Tensor, y: torch.Tensor | None = None, mask: torch.Tensor | None = None, return_attn_weights: bool = False):
+        if self.self_attention:
+            attn_out = self.mha(x, mask, return_attn_weights=return_attn_weights)
+        else:
+            attn_out = self.mha(x, y, mask, return_attn_weights=return_attn_weights)
         if return_attn_weights:
             attn_out, attn_weights = attn_out
         out = x + self.dropout(attn_out)
@@ -292,6 +317,45 @@ class SelfAttentionBlock(nn.Module):
         if return_attn_weights:
             return out, attn_weights
         return out
+
+class InducedSelfAttentionBlock(nn.Module):
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        score_fn: AttentionScoreFunction,
+        num_inducing_points: int,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+
+        self.inducing_points = nn.Parameter(torch.randn(num_inducing_points, d_model))
+
+        self.mha1 = MultiHeadAttention(d_model, num_heads, score_fn, dropout)
+        self.mha2 = MultiHeadAttention(d_model, num_heads, score_fn, dropout)
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None):
+        B = x.size(0)
+
+        # Inducing points attend to input
+        inducing_points_expanded = self.inducing_points.unsqueeze(0).expand(B, -1, -1)
+        attn_out1 = self.mha1(inducing_points_expanded, mask)
+        out1 = inducing_points_expanded + self.dropout1(attn_out1)
+        out1 = self.norm1(out1)
+
+        # Input attends to inducing points
+        attn_out2 = self.mha2(x, mask)
+        out2 = x + self.dropout2(attn_out2)
+        out2 = self.norm2(out2)
+
+        return out2
+    
 
 class SinusoidalPositionalEncoding(nn.Module):
     """
@@ -328,7 +392,27 @@ class SinusoidalPositionalEncoding(nn.Module):
         seq_len = x.size(1)
         return x + self.pe[:, :seq_len]
     
-    
+class LearnedPositionalEncoding(nn.Module):
+    """
+    Learned positional encoding for Transformer inputs.
+
+    Input shape:
+        x: [batch_size, seq_len, d_model]
+
+    Output shape:
+        x + positional_encoding: [batch_size, seq_len, d_model]
+    """
+
+    def __init__(self, d_model: int, max_len: int = 5000):
+        super().__init__()
+        self.pe = nn.Parameter(torch.randn(max_len, d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq_len = x.size(1)
+        return x + self.pe[:, :seq_len]
+
+pos_enc_types = {"Sinusoidal": SinusoidalPositionalEncoding, "Learned": LearnedPositionalEncoding}
+
 class TransformerEncoderLayer(nn.Module):
     def __init__(
         self,
@@ -337,10 +421,21 @@ class TransformerEncoderLayer(nn.Module):
         score_fn: AttentionScoreFunction,
         dim_feedforward: int = 2048,
         dropout: float = 0.1,
+        induced_attention: bool = False,
+        num_inducing_points: int = 16,
     ):
         super().__init__()
 
-        self.self_attn = MultiHeadAttention(d_model, num_heads, score_fn, dropout)
+        if induced_attention:
+            self.self_attn = InducedSelfAttentionBlock(
+                d_model=d_model,
+                num_heads=num_heads,
+                score_fn=score_fn,
+                num_inducing_points=num_inducing_points,
+                dropout=dropout
+            )
+        else:
+            self.self_attn = MultiHeadAttention(d_model, num_heads, score_fn, dropout)
 
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
@@ -368,7 +463,83 @@ class TransformerEncoderLayer(nn.Module):
         if return_attn_weights:
             return x, attn_weights
         return x
+
+class SetTransformerClassifier(nn.Module):
+    def __init__(
+        self,
+        score_fn: AttentionScoreFunction = ScaledDotProductScore(head_dim=32),
+        emb_dim=64,
+        num_heads=4,
+        ff_dim=64,
+        num_layers_induced=1,
+        num_layers=1,
+        num_seed_vectors=1,
+        num_inducing_points: List[int] = [16],
+        num_classes=10,
+        dropout=0,
+    ):
+        super().__init__()
+        assert num_layers_induced == len(num_inducing_points), f"num_layer_induced{num_layers_induced} : num_inducing_points{num_inducing_points}"
+        self.set_vec = nn.Parameter(torch.randn(num_seed_vectors, emb_dim))
+
+        self.input_proj = nn.Sequential(
+            nn.Linear(3, emb_dim),
+            nn.ReLU(),
+            nn.Linear(emb_dim, emb_dim),
+        )
+        self.encoder = nn.ModuleList(
+            [
+                TransformerEncoderLayer(
+            d_model=emb_dim,
+            num_heads=num_heads,
+            score_fn=score_fn, # TODO: should seperate learnable parameters of score_fn (
+            dim_feedforward=ff_dim,
+            dropout=dropout,
+            induced_attention=True,
+            num_inducing_points=num_inducing_point,
+            ) for num_inducing_point in num_inducing_points] 
+            + 
+            [
+                TransformerEncoderLayer(
+            d_model=emb_dim,
+            num_heads=num_heads,
+            score_fn=score_fn, # TODO: should seperate learnable parameters of score_fn (if exists) for different layers
+            dim_feedforward=ff_dim,
+            dropout=dropout,
+        )
+                for _ in range(num_layers) # Normal layer
+            ]
+        )
+
+        self.decoder = MultiheadAttentionBlock(d_model=emb_dim, num_heads=num_heads, score_fn=score_fn, dropout=dropout, self_attention=False)
+
+        self.out = nn.Linear(emb_dim, num_classes)
+
+    def forward(self, x, return_attn_weights=False):
+        mask = None
+        if hasattr(x, "pos") and hasattr(x, "batch"):
+            pos = x.pos
+            batch = x.batch # We need max(batch) + 1 predictions, compare what we get in Deepsets
+            z, mask = to_dense_batch(pos, batch)
+        else:
+            assert x.dim() == 3, f"Check input shape {x.shape}, expected [B,N,F]"
+            z = x
+        z = self.input_proj(z)
+
+        attn_weights = []
+        for layer in self.encoder:
+            if return_attn_weights:
+                z, attn_weight = layer(z, return_attn_weights=True, mask=mask)
+                attn_weights.append(attn_weight)
+            else:
+                z = layer(z)
+        z = self.decoder(self.set_vec.unsqueeze(0).expand(z.size(0), -1, -1), z)
+        cls = z[:, -1]
+        if return_attn_weights:
+            return self.out(cls), attn_weights
+        return self.out(cls)
     
+
 class TransformerClassifier(nn.Module):
     def __init__(
         self,
@@ -381,15 +552,18 @@ class TransformerClassifier(nn.Module):
         num_layers=1,
         num_classes=10,
         use_positional_encoding=True,
+        pe_type:str = 'Sinusoidal'
     ):
         super().__init__()
 
         self.emb = nn.Embedding(vocab_size, emb_dim)
-
-        self.pos_enc = SinusoidalPositionalEncoding(
-            d_model=emb_dim,
-            max_len=seq_len + 1,
-        ) if use_positional_encoding else nn.Identity()
+        if use_positional_encoding:
+            self.pos_enc = pos_enc_types[pe_type](
+                d_model=emb_dim,
+                max_len=seq_len + 1,
+            )
+        else:
+            self.pos_enc = nn.Identity()
 
         self.encoder = nn.ModuleList(
             [

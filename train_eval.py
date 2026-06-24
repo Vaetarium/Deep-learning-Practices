@@ -473,7 +473,6 @@ def plot_attention_heatmap(
 
     batch = next(iter(dataloader))
     inputs, labels = unpack_batch(batch)
-    inputs, labels = batch
     sample_input = [inp[sample_idx] for inp in inputs] if isinstance(inputs, list) else inputs[sample_idx]
     print(f"inputs is: {sample_input}, labels is: {labels[sample_idx]}")
     if isinstance(inputs, list):

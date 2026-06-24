@@ -311,7 +311,9 @@ def delayed_marked_recall_test():
                 if "bias" in name:
                     hidden_dim = param.shape[0] // 4
                     param.data[hidden_dim:2 * hidden_dim].fill_(1.0)
-    num_classes = 20
+    num_classes = 60
+    num_head = 1
+    head_dim = (num_classes + 1) //num_head
 
     models = {
         # "RNN": TorchRNNClassifier(
@@ -320,39 +322,51 @@ def delayed_marked_recall_test():
         #     hidden_dim=128,
         #     num_classes=num_classes,
         # ),
-        "LSTM": TorchRNNClassifier(
-            rnn_type="lstm",
-            input_dim=num_classes + 1, # one-hot encoding of input token + mask token
-            hidden_dim=128,
-            num_classes=num_classes,
-        ),
+        # "LSTM": TorchRNNClassifier(
+        #     rnn_type="lstm",
+        #     input_dim=num_classes + 1, # one-hot encoding of input token + mask token
+        #     hidden_dim=128,
+        #     num_classes=num_classes,
+        # ),
         # "GRU": TorchRNNClassifier(
         #     rnn_type="gru",
         #     input_dim=num_classes + 1, # one-hot encoding of input token + mask token
         #     hidden_dim=128,
         #     num_classes=num_classes,
         # ),
-        "Transformer": TransformerClassifier(
-            score_fn=ScaledDotProductScore(head_dim=32),
+        "Transformer_Sinusoidal_pe": TransformerClassifier(
+            score_fn=ScaledDotProductScore(head_dim=head_dim),
             vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
-            seq_len=128,
+            seq_len=256,
             emb_dim=num_classes + 1, # one-hot encoding of input token + mask token
             num_heads=1,
             ff_dim=128,
             num_layers=2,
             num_classes=num_classes,
+            pe_type='Sinusoidal'
         ),
-        "Transformer_no_pe": TransformerClassifier(
-            score_fn=ScaledDotProductScore(head_dim=32),
+        "Transformer_learned_pe": TransformerClassifier(
+            score_fn=ScaledDotProductScore(head_dim=head_dim),
             vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
-            seq_len=128,
+            seq_len=256,
             emb_dim=num_classes + 1, # one-hot encoding of input token + mask token
             num_heads=1,
             ff_dim=128,
             num_layers=2,
             num_classes=num_classes,
-            use_positional_encoding=False,
+            pe_type='Learned'
         ),
+        # "Transformer_no_pe": TransformerClassifier(
+        #     score_fn=ScaledDotProductScore(head_dim=head_dim),
+        #     vocab_size=100,  # Not used since input is continuous, but set to seq_len for safety
+        #     seq_len=256,
+        #     emb_dim=num_classes + 1, # one-hot encoding of input token + mask token
+        #     num_heads=1,
+        #     ff_dim=128,
+        #     num_layers=2,
+        #     num_classes=num_classes,
+        #     use_positional_encoding=False,
+        # ),
         #"myLSTM": RNNClassifier(LSTMLayer(d_in=2, d_hidden=128, batch_first=True), hidden_dim=128, num_classes=10),
         #"myGRU":RNNClassifier(GRULayer(d_in=28, d_hidden=128, batch_first=True), hidden_dim=128, num_classes=10)
     }
@@ -363,16 +377,16 @@ def delayed_marked_recall_test():
         val_samples=5_000,
         num_classes=num_classes,
         distractors=True,
-    ) if "Transformer" not in models else get_multi_marked_first_recall_dataloaders(
+    ) if all("Transformer" not in name for name in models) else get_multi_marked_first_recall_dataloaders(
         batch_size=128,
-        seq_len=100,
+        seq_len=80,
         train_samples=20_000,
         val_samples=5_000,
         num_classes=num_classes,
         num_markers=4,
         distractors=True,
     )
-    num_epochs = 10
+    num_epochs = 20
     loss_fn = nn.CrossEntropyLoss()
     results = {}
 

@@ -287,6 +287,8 @@ class MultiHeadAttention(nn.Module):
         context = context.view(B, T_q, self.d_model)
 
         out = self.out_proj(context)
+        if return_attn_weights:
+            return out, attn_weights
         return out
     
 class MultiheadAttentionBlock(nn.Module):
@@ -405,7 +407,7 @@ class LearnedPositionalEncoding(nn.Module):
 
     def __init__(self, d_model: int, max_len: int = 5000):
         super().__init__()
-        self.pe = nn.Parameter(torch.randn(max_len, d_model))
+        self.pe = nn.Parameter(torch.randn(1, max_len, d_model))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         seq_len = x.size(1)
@@ -435,7 +437,7 @@ class TransformerEncoderLayer(nn.Module):
                 dropout=dropout
             )
         else:
-            self.self_attn = MultiHeadAttention(d_model, num_heads, score_fn, dropout)
+            self.self_attn = MultiheadAttentionBlock(d_model, num_heads, score_fn, dropout)
 
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
